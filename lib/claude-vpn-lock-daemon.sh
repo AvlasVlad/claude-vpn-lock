@@ -1,35 +1,15 @@
 #!/bin/bash
-# claude-vpn-lock: traffic to Anthropic may leave this Mac only through a verified VPN tunnel.
+# claude-vpn-lock: pf enforces the verified interface for every process, including VPN apps.
+# The stock com.apple/* hook runs com.apple/000.ClaudeVPNLock without editing /etc/pf.conf:
+#     block return out quick on ! utunN to <claude_nets>      (pinned)
+#     block return out quick to <claude_nets>                 (closed)
+# A different interface is blocked in the kernel even before the daemon sees the change.
+# The daemon watches route events and ticks, verifies exits, holds a pf enable reference,
+# repairs the anchor and learns additional destination addresses from DNS.
 #
-# THE GUARANTEE is one pf rule in the anchor com.apple/000.ClaudeVPNLock:
-#
-#     block return out quick on ! utunN to <claude_nets>      (a verified tunnel exists)
-#     block return out quick to <claude_nets>                 (no verified tunnel)
-#
-# The kernel applies it to every packet of every process: Claude.app, the CLI, the VS Code
-# extension, and the VPN extension itself when it sends a flow "direct" past its own tunnel.
-# The rule names the one interface that was verified, so a tunnel that disappears, or comes
-# back under another name, is blocked with no reaction time at all; the daemon is not on the
-# packet path. The anchor hangs off the stock `anchor "com.apple/*"` in /etc/pf.conf, so
-# /etc/pf.conf is never edited.
-#
-# THE DAEMON keeps that rule correct:
-#   - pins it to the VPN interface that carries the route to Anthropic, after checking through
-#     that interface that the exit country is not blocked (RU, BY by default);
-#   - re-checks the exit every COUNTRY_INTERVAL seconds and blocks while it is RU/BY;
-#   - re-pins on interface events (route monitor) and every TICK seconds;
-#   - holds its own pf enable reference and re-loads the anchor if something flushed it;
-#   - learns addresses of Anthropic hosts that live outside Anthropic's own network.
-#
-# DIRECT_POLICY=country (off by default) adds one more verdict for a machine that is NOT behind
-# a VPN: if the route to Anthropic leaves through a plain interface (en0, en1, ...), the daemon
-# asks through that interface which country the network's own exit is in. Allowed country: the
-# same rule is pinned to that interface (`on ! en0`), so a VPN switched on later is blocked until
-# its exit is checked, and any change of the network (address, gateway, gateway MAC) closes the
-# lock at once and re-checks. Blocked country, or an answer that cannot be obtained: closed,
-# also for an already open network (a direct network has no "COUNTRY_FAIL=open").
-# The exit country of a direct network is re-asked every DIRECT_INTERVAL seconds: that bounds the
-# window for a change that no routing event announces (phone SIM swap, travel router).
+# DIRECT_POLICY=country also permits a verified plain interface (en*). A blocked country
+# or a changed network closes the lock immediately. Only an unchanged open link gets
+# one extra lookup after an inconclusive check. COUNTRY_FAIL never opens a direct network.
 #
 # Commands: run | once | status | verify | version
 # Sourced with CVL_LIB=1 it only defines functions (used by check.sh and the tests).
@@ -38,7 +18,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-VERSION=1.1.0
+VERSION=1.1.1
 
 # Everything lives under /opt/claude-vpn-lock, owned by root. Not /usr/local: on an Intel Mac
 # with Homebrew /usr/local/* belongs to the user, who could then swap what root runs.
@@ -436,7 +416,7 @@ learn() {
 
 # ------------------------------------------------------------------ exit country
 
-# $1 = source address (the tunnel's), $2 = seconds left. Prints "<CC> <exit ip>".
+# $1 = source address, $2 = seconds left, $3 = per-URL limit. Prints "<CC> <exit ip>".
 # Understands Cloudflare's trace (loc=/ip=) and ipinfo-style JSON ("country"/"ip").
 country_lookup() {
   local url body cc ip left t deadline first=1
@@ -448,8 +428,8 @@ country_lookup() {
     [ "${first}" = 1 ] && [ "${left}" -lt 1 ] && left=1
     first=0
     [ "${left}" -ge 1 ] || return 1
-    t=3
-    [ "${left}" -lt 3 ] && t=${left}
+    t=${3:-3}
+    [ "${left}" -lt "${t}" ] && t=${left}
     body=$("${CURL}" -s -m "${t}" --interface "$1" -A claude-vpn-lock "${url}" 2>/dev/null) || body=""
     cc=$(printf '%s\n' "${body}" | sed -n -e 's/^loc=\([A-Za-z][A-Za-z]\)$/\1/p' \
            -e 's/.*"country"[ ]*:[ ]*"\([A-Za-z][A-Za-z]\)".*/\1/p' | head -1)
@@ -470,16 +450,16 @@ is_blocked_cc() {
 }
 
 # Status 0 = exit allowed, 1 = exit country blocked, 2 = unknown. Sets VERDICT.
-# Hard limit COUNTRY_WAIT_MAX seconds in total: the event loop waits for it.
+# Optional $2: one retry pass, allowing a slow URL to use the entire retry budget.
 check_exit() {
   local deadline res cc ip left first=1
-  deadline=$(( $(date +%s) + COUNTRY_WAIT_MAX ))
+  deadline=$(( $(date +%s) + ${2:-$COUNTRY_WAIT_MAX} ))
   while :; do
     left=$(( deadline - $(date +%s) ))
     [ "${first}" = 1 ] && [ "${left}" -lt 1 ] && left=1   # at least one attempt, see country_lookup
     first=0
     [ "${left}" -ge 1 ] || break
-    if res=$(country_lookup "$1" "${left}"); then
+    if res=$(country_lookup "$1" "${left}" "${2:-3}"); then
       cc=${res%% *}
       ip=${res#* }
       printf 'at=%s\ncc=%s\nip=%s\n' "$(date +%s)" "${cc}" "${ip}" >"${COUNTRY_FILE}"
@@ -487,6 +467,7 @@ check_exit() {
       is_blocked_cc "${cc}" && return 1
       return 0
     fi
+    [ -z "${2:-}" ] || break
     [ $(( deadline - $(date +%s) )) -ge 2 ] || break
     sleep 1
   done
@@ -543,10 +524,26 @@ set_country() { apply country closed "$1" "$2"; }
 set_closed()  { apply closed closed "" "$1"; }
 
 verify_and_apply() {   # $1 identity  $2 why
-  local src rc
+  local src rc retried=0
   src=$(first_addr "$1")
   check_exit "${src}"
   rc=$?
+  if [ "${rc}" = 2 ] && [ "${MODE}" = open ] && [ "${PINNED_ID}" = "$1" ] && is_link_id "$1"; then
+    # The first lookup may have outlived the network. Never extend a stale pin.
+    if [ "$(current_identity)" != "$1" ]; then
+      set_closed "$2; network changed before retry"
+      return 0
+    fi
+    log "WARN $2; ${VERDICT}; retrying direct network once (6 s)"
+    check_exit "${src}" 6
+    rc=$?
+    if [ "${rc}" = 0 ] && [ "$(current_identity)" != "$1" ]; then
+      set_closed "$2; network changed during retry"
+      counter_bump link_unknown_retry
+      return 0
+    fi
+    retried=1
+  fi
   LAST_COUNTRY=$(date +%s)
   [ "${rc}" -le 1 ] && LINK_UNKNOWN_ID=""
   case "${rc}" in
@@ -595,6 +592,7 @@ verify_and_apply() {   # $1 identity  $2 why
       fi
       ;;
   esac
+  [ "${retried}" = 1 ] && counter_bump link_unknown_retry
   return 0
 }
 

@@ -149,20 +149,21 @@ By default the lock demands a VPN at all times. If you live or travel in a count
   through that very network, which country its own exit is in. Allowed country: Claude works
   directly, with no VPN latency. The rule is then pinned to that interface
   (`block ... on ! en0 ...`), so a VPN switched on later is blocked until its exit is checked.
-- **Blocked country, or the answer cannot be obtained: closed.** An unknown country is never
-  allowed on a direct network, not even one that was open a moment ago (`COUNTRY_FAIL` does
-  not apply to it).
+- **A blocked country closes the lock immediately.** A new network stays closed until
+  verified. On an already open, unchanged network, an inconclusive check gets one more
+  pass with a shared 6 s budget. A second failure closes the lock. The daemon checks
+  the network identity before retrying and before accepting a successful retry.
+  `COUNTRY_FAIL` applies only to tunnels.
 - **A VPN is on:** unchanged. A tunnel whose exit is in `BLOCKED_COUNTRIES` (for example a
   Russian VPN you switch on to test something) keeps Claude blocked.
 - **The network changes** (other Wi-Fi, other gateway, even in the same address range): the
-  lock closes and checks again before opening. On a routing event this happens at once; if
-  nothing announces the change, within one 5 s tick.
+  lock closes and checks again before opening. The daemon checks for changes on routing
+  events and every 5 s when idle. A lookup in progress can delay event processing.
 
-This mode has a reaction window the tunnel mode does not: the interface name stays `en0` when
-you move to another network, so for the first moments after a change the old rule is still in
-place. If the address, the gateway and its MAC all stay the same while the exit country
-changes (a phone hotspot after a SIM swap, a travel router), no event announces it and the
-window is up to `DIRECT_INTERVAL` seconds (10 by default). Keep `block` if that is not
+If the address, gateway and its MAC stay the same while the exit country changes (a phone
+hotspot after a SIM swap, a travel router), detection depends on the periodic check.
+By default allow 10 s until the next check is due (`DIRECT_INTERVAL`), up to 8 s for
+the check and 6 s for the retry, plus scheduling and processing time. Keep `block` if that is not
 acceptable. `check.sh` runs different checks (D2-D4) while a direct network is allowed.
 
 ## Logs and status
@@ -252,7 +253,7 @@ check, the VPN switched off and on by hand, uninstall, reinstall. From that run 
   was corrected after this run (it sampled a moment before the daemon switched); the result
   above was confirmed by the daemon log and by hand.
 
-The daemon's logic is also covered by `tests/sim.sh`: 119 checks on fake `pfctl`, `route`,
+The daemon's logic is also covered by `tests/sim.sh`: 132 checks on fake `pfctl`, `route`,
 `ifconfig`, `arp`, `curl` and a fake clock, no root needed. It runs on every push. Every
 decision of the direct mode was shown to turn a test red when it is removed.
 
